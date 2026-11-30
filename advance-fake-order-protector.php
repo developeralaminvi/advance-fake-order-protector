@@ -3,7 +3,7 @@
  * Plugin Name: Sarkar IT Fake Order Protector
  * Plugin URI: https://www.sarkarit.com/fake-order-protector/
  * Description: Advanced WooCommerce fake order prevention, Bangladeshi phone number validation, IP/Phone 1-click blocklist, repeat order protection with WhatsApp redirection, real-time incomplete orders capture, and multi-courier delivery ratio analytics.
- * Version: 1.9.4
+ * Version: 1.11.0
  * Author: Sarkar IT
  * Author URI: https://www.sarkarit.com/
  * Text Domain: advance-fake-order-protector
@@ -23,7 +23,7 @@ if (!defined('ABSPATH')) {
 }
 
 // Define Plugin Constants
-define('AFOP_VERSION', '1.9.4');
+define('AFOP_VERSION', '1.11.0');
 define('AFOP_PLUGIN_FILE', __FILE__);
 define('AFOP_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('AFOP_PLUGIN_URL', plugin_dir_url(__FILE__));
@@ -50,6 +50,7 @@ final class AFOP_Plugin {
     public $courier_checker;
     public $admin;
     public $blocks;
+    public $stock_alerts;
 
     /**
      * Get instance
@@ -83,6 +84,7 @@ final class AFOP_Plugin {
         require_once AFOP_PLUGIN_DIR . 'includes/class-afop-courier-checker.php';
         require_once AFOP_PLUGIN_DIR . 'includes/class-afop-admin.php';
         require_once AFOP_PLUGIN_DIR . 'includes/class-afop-blocks.php';
+        require_once AFOP_PLUGIN_DIR . 'includes/class-afop-stock-alerts.php';
 
         // Initialize modules
         $this->validator         = new AFOP_Validator();
@@ -92,6 +94,7 @@ final class AFOP_Plugin {
         $this->courier_checker   = new AFOP_Courier_Checker();
         $this->admin             = new AFOP_Admin();
         $this->blocks            = new AFOP_Blocks();
+        $this->stock_alerts      = new AFOP_Stock_Alerts();
     }
 
     /**

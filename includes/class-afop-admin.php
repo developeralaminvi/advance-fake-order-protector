@@ -41,19 +41,22 @@ class AFOP_Admin {
      * Register Admin Menus
      */
     public function register_admin_menus() {
-        // Incomplete orders count for badge
-        $incomplete_count = $this->get_incomplete_count();
-        $badge = $incomplete_count > 0 ? sprintf(' <span class="update-plugins count-%d"><span class="plugin-count">%d</span></span>', $incomplete_count, $incomplete_count) : '';
+        $capture_enabled = get_option('afop_enable_incomplete_capture', 'no') === 'yes';
+        if ($capture_enabled) {
+            // Only count recovery leads when their menus are visible.
+            $incomplete_count = $this->get_incomplete_count();
+            $badge = $incomplete_count > 0 ? sprintf(' <span class="update-plugins count-%d"><span class="plugin-count">%d</span></span>', $incomplete_count, $incomplete_count) : '';
 
-        // 1. Submenu directly under WooCommerce menu (right below Orders)
-        add_submenu_page(
-            'woocommerce',
-            __('Incomplete Orders', 'advance-fake-order-protector'),
-            __('Incomplete Orders', 'advance-fake-order-protector') . $badge,
-            'manage_woocommerce',
-            'afop-incomplete-orders',
-            array($this, 'render_incomplete_orders_page')
-        );
+            // 1. Submenu directly under WooCommerce menu (right below Orders)
+            add_submenu_page(
+                'woocommerce',
+                __('Incomplete Orders', 'advance-fake-order-protector'),
+                __('Incomplete Orders', 'advance-fake-order-protector') . $badge,
+                'manage_woocommerce',
+                'afop-incomplete-orders',
+                array($this, 'render_incomplete_orders_page')
+            );
+        }
 
         // 2. Main Plugin Top-Level Menu
         add_menu_page(
@@ -75,14 +78,16 @@ class AFOP_Admin {
             array($this, 'render_settings_page')
         );
 
-        add_submenu_page(
-            'afop-settings',
-            __('Incomplete Orders', 'advance-fake-order-protector'),
-            __('Incomplete Orders', 'advance-fake-order-protector') . $badge,
-            'manage_woocommerce',
-            'afop-incomplete-orders',
-            array($this, 'render_incomplete_orders_page')
-        );
+        if ($capture_enabled) {
+            add_submenu_page(
+                'afop-settings',
+                __('Incomplete Orders', 'advance-fake-order-protector'),
+                __('Incomplete Orders', 'advance-fake-order-protector') . $badge,
+                'manage_woocommerce',
+                'afop-incomplete-orders',
+                array($this, 'render_incomplete_orders_page')
+            );
+        }
 
         add_submenu_page(
             'afop-settings',
@@ -153,7 +158,7 @@ class AFOP_Admin {
                 'unblock'          => __('Unblock', 'advance-fake-order-protector'),
                 'confirm_delete'   => __('আপনি কি নিশ্চিত এটি ডিলিট করতে চান?', 'advance-fake-order-protector'),
                 'confirm_bulk_del' => __('নির্বাচিত রেকর্ডগুলো ডিলিট করতে চান?', 'advance-fake-order-protector'),
-                'confirm_recovered'=> __('আপনি কি এটিকে Recovered হিসেবে মার্ক করতে চান?', 'advance-fake-order-protector')
+                'status_failed'    => __('স্ট্যাটাস সেভ হয়নি। আবার চেষ্টা করুন।', 'advance-fake-order-protector')
             )
         ));
     }
@@ -321,18 +326,20 @@ class AFOP_Admin {
 
         // Fetch quick cached courier delivery stats
         $courier_stat = AFOP_Courier_Checker::get_quick_courier_stat($normalized_phone);
-        $has_data = !empty($courier_stat) && !empty($courier_stat['has_api']) && isset($courier_stat['delivery_rate']);
-        $rate_num = $has_data ? round(floatval($courier_stat['delivery_rate'])) : 0;
-        $total_orders = $has_data && isset($courier_stat['total_orders']) ? intval($courier_stat['total_orders']) : 0;
-        $delivered = $has_data && isset($courier_stat['delivered']) ? intval($courier_stat['delivered']) : 0;
-        $returned = $has_data && isset($courier_stat['returned']) ? intval($courier_stat['returned']) : 0;
+        $has_data = !empty($courier_stat['success']) && !empty($courier_stat['has_api']) && (isset($courier_stat['delivery_rate']) || !empty($courier_stat['customer_rating']));
+        $has_rate = $has_data && isset($courier_stat['delivery_rate']);
+        $has_rating = $has_data && !empty($courier_stat['customer_rating']);
+        $rate_num = $has_rate ? round(floatval($courier_stat['delivery_rate'])) : 0;
+        $total_orders = $has_data && isset($courier_stat['total_orders']) ? (string) $courier_stat['total_orders'] : ($courier_stat['volume_range'] ?? '—');
+        $delivered = $has_data && isset($courier_stat['delivered']) ? (string) $courier_stat['delivered'] : '—';
+        $returned = $has_data && isset($courier_stat['returned']) ? (string) $courier_stat['returned'] : '—';
 
         $risk_level = 'neutral';
         $risk_label = __('Check', 'advance-fake-order-protector');
 
         if ($has_data) {
             if (isset($courier_stat['risk_level'])) {
-                $risk_level = $courier_stat['risk_level'];
+                $risk_level = $courier_stat['risk_level'] === 'unknown' ? 'neutral' : $courier_stat['risk_level'];
             } elseif ($rate_num >= 75) {
                 $risk_level = 'safe';
             } elseif ($rate_num >= 50) {
@@ -341,12 +348,17 @@ class AFOP_Admin {
                 $risk_level = 'high';
             }
 
-            if ($risk_level === 'safe') {
+            if ($risk_level === 'neutral') {
+                $risk_label = __('Insufficient History', 'advance-fake-order-protector');
+            } elseif ($risk_level === 'safe') {
                 $risk_label = __('Safe', 'advance-fake-order-protector');
             } elseif ($risk_level === 'medium') {
                 $risk_label = __('Medium', 'advance-fake-order-protector');
             } else {
                 $risk_label = __('Risky', 'advance-fake-order-protector');
+            }
+            if ($has_rating) {
+                $risk_label = $courier_stat['rating_label'] ?: __('Customer Rating', 'advance-fake-order-protector');
             }
         }
         ?>
@@ -360,11 +372,11 @@ class AFOP_Admin {
                     <path class="afop-circle-bg" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
                     <path class="afop-circle-progress" stroke-dasharray="<?php echo esc_attr($has_data ? $rate_num : '0'); ?>, 100" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
                 </svg>
-                <span class="afop-mini-chart-percent"><?php echo $has_data ? esc_html($rate_num . '%') : '<i class="fa-solid fa-chart-pie"></i>'; ?></span>
+                <span class="afop-mini-chart-percent"><?php echo $has_rate ? esc_html($rate_num . '%') : ($has_rating ? '—' : '<i class="fa-solid fa-chart-pie"></i>'); ?></span>
             </div>
             <div class="afop-mini-graph-info">
                 <div class="afop-mini-graph-header">
-                    <span class="afop-mini-rate-text"><?php /* translators: Numeric placeholders are counts or percentages; string placeholders identify the customer or blocklist item. */ echo $has_data ? esc_html(sprintf(__('%d%% Delivery', 'advance-fake-order-protector'), $rate_num)) : esc_html__('Courier Ratio', 'advance-fake-order-protector'); ?></span>
+                    <span class="afop-mini-rate-text"><?php /* translators: Numeric placeholders are counts or percentages; string placeholders identify the customer or blocklist item. */ echo $has_rating && !$has_rate ? esc_html__('Pathao Rating', 'advance-fake-order-protector') : ($has_rate ? esc_html(sprintf(__('%d%% Delivery', 'advance-fake-order-protector'), $rate_num)) : esc_html__('Courier Ratio', 'advance-fake-order-protector')); ?></span>
                     <span class="afop-mini-risk-tag tag-<?php echo esc_attr($risk_level); ?>"><?php echo esc_html($risk_label); ?></span>
                 </div>
                 <div class="afop-mini-bar-track">
@@ -372,9 +384,9 @@ class AFOP_Admin {
                 </div>
                 <div class="afop-mini-graph-sub">
                     <?php if ($has_data): ?>
-                        <span><i class="fa-solid fa-check"></i> <?php echo intval($delivered); ?></span>
-                        <span><i class="fa-solid fa-rotate-left"></i> <?php echo intval($returned); ?></span>
-                        <span>(<?php echo intval($total_orders); ?>)</span>
+                        <span><i class="fa-solid fa-check"></i> <?php echo esc_html($delivered); ?></span>
+                        <span><i class="fa-solid fa-rotate-left"></i> <?php echo esc_html($returned); ?></span>
+                        <span>(<?php echo esc_html($total_orders); ?>)</span>
                     <?php else: ?>
                         <span><i class="fa-solid fa-bolt"></i> <?php esc_html_e('Click to check', 'advance-fake-order-protector'); ?></span>
                     <?php endif; ?>
@@ -521,18 +533,20 @@ class AFOP_Admin {
 
         $has_any_api = AFOP_Courier_Checker::has_any_api_configured();
         $courier_stat = ($has_any_api && !empty($normalized_phone)) ? AFOP_Courier_Checker::get_quick_courier_stat($normalized_phone) : null;
-        $has_data = !empty($courier_stat) && !empty($courier_stat['has_api']) && isset($courier_stat['delivery_rate']);
-        $rate_num = $has_data ? round(floatval($courier_stat['delivery_rate'])) : 0;
-        $total_orders = $has_data && isset($courier_stat['total_orders']) ? intval($courier_stat['total_orders']) : 0;
-        $delivered = $has_data && isset($courier_stat['delivered']) ? intval($courier_stat['delivered']) : 0;
-        $returned = $has_data && isset($courier_stat['returned']) ? intval($courier_stat['returned']) : 0;
+        $has_data = !empty($courier_stat['success']) && !empty($courier_stat['has_api']) && (isset($courier_stat['delivery_rate']) || !empty($courier_stat['customer_rating']));
+        $has_rate = $has_data && isset($courier_stat['delivery_rate']);
+        $has_rating = $has_data && !empty($courier_stat['customer_rating']);
+        $rate_num = $has_rate ? round(floatval($courier_stat['delivery_rate'])) : 0;
+        $total_orders = $has_data && isset($courier_stat['total_orders']) ? (string) $courier_stat['total_orders'] : ($courier_stat['volume_range'] ?? '—');
+        $delivered = $has_data && isset($courier_stat['delivered']) ? (string) $courier_stat['delivered'] : '—';
+        $returned = $has_data && isset($courier_stat['returned']) ? (string) $courier_stat['returned'] : '—';
 
         $risk_level = 'neutral';
         $risk_label = __('Check Ratio', 'advance-fake-order-protector');
 
         if ($has_data) {
             if (isset($courier_stat['risk_level'])) {
-                $risk_level = $courier_stat['risk_level'];
+                $risk_level = $courier_stat['risk_level'] === 'unknown' ? 'neutral' : $courier_stat['risk_level'];
             } elseif ($rate_num >= 75) {
                 $risk_level = 'safe';
             } elseif ($rate_num >= 50) {
@@ -541,12 +555,17 @@ class AFOP_Admin {
                 $risk_level = 'high';
             }
 
-            if ($risk_level === 'safe') {
+            if ($risk_level === 'neutral') {
+                $risk_label = __('Insufficient History', 'advance-fake-order-protector');
+            } elseif ($risk_level === 'safe') {
                 $risk_label = __('Safe Customer', 'advance-fake-order-protector');
             } elseif ($risk_level === 'medium') {
                 $risk_label = __('Medium Risk', 'advance-fake-order-protector');
             } else {
                 $risk_label = __('High Risk', 'advance-fake-order-protector');
+            }
+            if ($has_rating) {
+                $risk_label = $courier_stat['rating_label'] ?: __('Customer Rating', 'advance-fake-order-protector');
             }
         }
         ?>
@@ -603,11 +622,11 @@ class AFOP_Admin {
                             <path class="afop-circle-bg" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
                             <path class="afop-circle-progress" stroke-dasharray="<?php echo esc_attr($has_data ? $rate_num : '0'); ?>, 100" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
                         </svg>
-                        <span class="afop-mini-chart-percent"><?php echo $has_data ? esc_html($rate_num . '%') : '<i class="fa-solid fa-chart-pie"></i>'; ?></span>
+                        <span class="afop-mini-chart-percent"><?php echo $has_rate ? esc_html($rate_num . '%') : ($has_rating ? '—' : '<i class="fa-solid fa-chart-pie"></i>'); ?></span>
                     </div>
                     <div class="afop-mini-graph-info">
                         <div class="afop-mini-graph-header">
-                            <span class="afop-mini-rate-text"><?php /* translators: Numeric placeholders are counts or percentages; string placeholders identify the customer or blocklist item. */ echo $has_data ? esc_html(sprintf(__('%d%% Delivery Rate', 'advance-fake-order-protector'), $rate_num)) : esc_html__('Check Delivery Ratio', 'advance-fake-order-protector'); ?></span>
+                            <span class="afop-mini-rate-text"><?php /* translators: Numeric placeholders are counts or percentages; string placeholders identify the customer or blocklist item. */ echo $has_rating && !$has_rate ? esc_html__('Pathao Rating', 'advance-fake-order-protector') : ($has_rate ? esc_html(sprintf(__('%d%% Delivery Rate', 'advance-fake-order-protector'), $rate_num)) : esc_html__('Check Delivery Ratio', 'advance-fake-order-protector')); ?></span>
                             <span class="afop-mini-risk-tag tag-<?php echo esc_attr($risk_level); ?>"><?php echo esc_html($risk_label); ?></span>
                         </div>
                         <div class="afop-mini-bar-track">
@@ -615,9 +634,9 @@ class AFOP_Admin {
                         </div>
                         <div class="afop-mini-graph-sub">
                             <?php if ($has_data): ?>
-                                <span><i class="fa-solid fa-check"></i> <?php echo intval($delivered); ?> Deliv</span>
-                                <span><i class="fa-solid fa-rotate-left"></i> <?php echo intval($returned); ?> Return</span>
-                                <span>(<?php echo intval($total_orders); ?> Total)</span>
+                                <span><i class="fa-solid fa-check"></i> <?php echo esc_html($delivered); ?> Deliv</span>
+                                <span><i class="fa-solid fa-rotate-left"></i> <?php echo esc_html($returned); ?> Return</span>
+                                <span>(<?php echo esc_html($total_orders); ?> Total)</span>
                             <?php else: ?>
                                 <span><i class="fa-solid fa-bolt"></i> <?php esc_html_e('Click to check intelligence', 'advance-fake-order-protector'); ?></span>
                             <?php endif; ?>
@@ -927,17 +946,20 @@ class AFOP_Admin {
         ?>
         <div class="wrap afop-admin-wrap">
             <div class="afop-header-banner">
+                <div class="afop-header-top"><span><?php esc_html_e('SARKAR IT / STORE TOOLS', 'advance-fake-order-protector'); ?></span><span class="afop-version">v<?php echo esc_html(AFOP_VERSION); ?></span></div>
                 <div class="afop-header-content">
-                    <h1><i class="fa-solid fa-shield-halved"></i> Sarkar IT Fake Order Protector</h1>
+                    <h1><span class="dashicons dashicons-shield-alt" aria-hidden="true"></span> Sarkar IT Fake Order Protector</h1>
                     <p>WooCommerce Fake Order Defense, Bangladeshi Phone Verification, Repeat Order Protection with WhatsApp & Multi-Courier Ratio Analysis</p>
                 </div>
             </div>
+            <hr class="wp-header-end">
 
             <h2 class="nav-tab-wrapper">
-                <a href="?page=afop-settings&tab=general" class="nav-tab <?php echo $active_tab === 'general' ? 'nav-tab-active' : ''; ?>"><i class="fa-solid fa-gear"></i> General & WhatsApp</a>
-                <a href="?page=afop-settings&tab=validation" class="nav-tab <?php echo $active_tab === 'validation' ? 'nav-tab-active' : ''; ?>"><i class="fa-solid fa-mobile-screen"></i> BD Phone Validator</a>
-                <a href="?page=afop-settings&tab=repeat" class="nav-tab <?php echo $active_tab === 'repeat' ? 'nav-tab-active' : ''; ?>"><i class="fa-solid fa-repeat"></i> Repeat Order Protection</a>
-                <a href="?page=afop-settings&tab=courier" class="nav-tab <?php echo $active_tab === 'courier' ? 'nav-tab-active' : ''; ?>"><i class="fa-solid fa-truck-fast"></i> Courier API Settings</a>
+                <a href="?page=afop-settings&tab=general" class="nav-tab <?php echo $active_tab === 'general' ? 'nav-tab-active' : ''; ?>"><span class="dashicons dashicons-admin-generic" aria-hidden="true"></span> General & WhatsApp</a>
+                <a href="?page=afop-settings&tab=validation" class="nav-tab <?php echo $active_tab === 'validation' ? 'nav-tab-active' : ''; ?>"><span class="dashicons dashicons-smartphone" aria-hidden="true"></span> BD Phone Validator</a>
+                <a href="?page=afop-settings&tab=repeat" class="nav-tab <?php echo $active_tab === 'repeat' ? 'nav-tab-active' : ''; ?>"><span class="dashicons dashicons-update" aria-hidden="true"></span> Repeat Order Protection</a>
+                <a href="?page=afop-settings&tab=courier" class="nav-tab <?php echo $active_tab === 'courier' ? 'nav-tab-active' : ''; ?>"><span class="dashicons dashicons-car" aria-hidden="true"></span> Courier API Settings</a>
+                <a href="<?php echo esc_url(admin_url('admin.php?page=afop-stock-alerts')); ?>" class="nav-tab"><span class="dashicons dashicons-archive" aria-hidden="true"></span><?php esc_html_e('Stock Alerts', 'advance-fake-order-protector'); ?></a>
             </h2>
 
             <form method="post" action="">
@@ -946,7 +968,7 @@ class AFOP_Admin {
 
                 <?php if ($active_tab === 'general'): ?>
                     <div class="afop-settings-section">
-                        <h3><i class="fa-brands fa-whatsapp"></i> General & WhatsApp Support Configuration</h3>
+                        <h3><span class="dashicons dashicons-format-chat" aria-hidden="true"></span> General & WhatsApp Support Configuration</h3>
                         <table class="form-table">
                             <tr>
                                 <th scope="row">WhatsApp Support Number</th>
@@ -994,18 +1016,18 @@ class AFOP_Admin {
                                 <td>
                                     <label>
                                         <input type="checkbox" name="afop_enable_incomplete_capture" value="yes" <?php checked(get_option('afop_enable_incomplete_capture', 'no'), 'yes'); ?>>
-                                        গ্রাহক সম্মতি দেওয়ার পরে সঠিক ফোন নম্বরসহ অসম্পূর্ণ চেকআউটের তথ্য সেভ করুন।
+                                        গ্রাহক চেকআউটে সঠিক ফোন নম্বর দেওয়ার সাথে সাথে অসম্পূর্ণ চেকআউটের তথ্য স্বয়ংক্রিয়ভাবে সেভ করুন।
                                     </label>
                                 </td>
                             </tr>
                         </table>
                     </div>
 
-                    <p>Incomplete capture requires the customer's unchecked consent box at checkout. Update your store privacy policy before enabling it.</p>
+                    <p>Incomplete capture saves checkout details automatically, without a checkbox for the customer. Describe it in your store privacy policy before enabling it, and follow the privacy laws that apply to your customers.</p>
                     <label>Lead retention (days): <input type="number" name="afop_incomplete_retention_days" min="1" max="365" value="<?php echo esc_attr(get_option('afop_incomplete_retention_days', 30)); ?>"></label>
                 <?php elseif ($active_tab === 'validation'): ?>
                     <div class="afop-settings-section">
-                        <h3><i class="fa-solid fa-mobile-screen"></i> Bangladeshi Mobile Number Validation Rules</h3>
+                        <h3><span class="dashicons dashicons-smartphone" aria-hidden="true"></span> Bangladeshi Mobile Number Validation Rules</h3>
                         <table class="form-table">
                             <tr>
                                 <th scope="row">Enable BD Phone Validation</th>
@@ -1042,7 +1064,7 @@ class AFOP_Admin {
 
                 <?php elseif ($active_tab === 'repeat'): ?>
                     <div class="afop-settings-section">
-                        <h3><i class="fa-solid fa-repeat"></i> Repeat / Duplicate Order Protection</h3>
+                        <h3><span class="dashicons dashicons-update" aria-hidden="true"></span> Repeat / Duplicate Order Protection</h3>
                         <table class="form-table">
                             <tr>
                                 <th scope="row">Enable Repeat Order Protection</th>
@@ -1090,7 +1112,7 @@ class AFOP_Admin {
 
                 <?php elseif ($active_tab === 'courier'): ?>
                     <div class="afop-settings-section">
-                        <h3><i class="fa-solid fa-truck-fast"></i> Courier API & Fraud Ratio Configuration</h3>
+                        <h3><span class="dashicons dashicons-car" aria-hidden="true"></span> Courier API & Fraud Ratio Configuration</h3>
                         <p class="description" style="margin-bottom: 20px;">এখানে প্রতিটি কুরিয়ার সার্ভিসের API সেটিংস আলাদা আলাদা সেকশনে সুন্দরভাবে সাজানো হয়েছে। আপনার ব্যবহৃত কুরিয়ারের ক্রেডেনশিয়াল টাইপ করে সেভ করুন।</p>
 
                         <p><label><input type="checkbox" name="afop_courier_consent" value="yes" <?php checked(get_option('afop_courier_consent', 'no'), 'yes'); ?>> Enable external courier requests. A staff lookup or refresh may send the customer's phone number to every configured provider listed below. Requests are off by default. Review the policies and inform customers before enabling.</label></p>
@@ -1098,8 +1120,8 @@ class AFOP_Admin {
                             <p>Opening a courier report checks all configured providers. A cached result is reused unless refreshed or expired. API credentials authenticate requests; customer names, addresses, emails and cart contents are not included in these API payloads. Pathao also receives merchant credentials when an authentication token is needed. Providers can see the store server's IP address.</p>
                             <ul>
                                 <li><strong>BDCourier:</strong> customer phone and the merchant's own API key go to api.bdcourier.com for delivery history. <a href="https://bdcourier.com/terms-of-service" target="_blank" rel="noopener noreferrer">Terms of Service</a> &middot; <a href="https://bdcourier.com/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>. Use only for genuine newly received orders awaiting verification. Do not scan old databases, recovery leads or random numbers, or resell/rebrand the service. Each merchant needs their own account and API key.</li>
-                                <li><strong>Steadfast:</strong> customer phone, API key and secret go to api.steadfast.com.bd for delivery/return history. <a href="https://steadfast.com.bd/terms-and-condition" target="_blank" rel="noopener noreferrer">Terms and Conditions</a> &middot; <a href="https://steadfast.com.bd/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</li>
-                                <li><strong>Pathao:</strong> customer phone and access token go to the selected Pathao API host for delivery ratings. Authentication sends merchant client ID, secret, username/password or refresh token. <a href="https://pathao.com/terms-of-service-merchant/" target="_blank" rel="noopener noreferrer">Merchant Terms</a> &middot; <a href="https://pathao.com/privacy/" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</li>
+                                <li><strong>Steadfast:</strong> customer phone, API key and secret go to portal.packzy.com for delivery ratios and available parcel counts. <a href="https://steadfast.com.bd/terms-and-condition" target="_blank" rel="noopener noreferrer">Terms and Conditions</a> &middot; <a href="https://steadfast.com.bd/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</li>
+                                <li><strong>Pathao:</strong> customer phone and access token go to merchant.pathao.com for customer delivery ratings (production only). Authentication sends merchant client ID, secret, username/password or refresh token. <a href="https://pathao.com/terms-of-service-merchant/" target="_blank" rel="noopener noreferrer">Merchant Terms</a> &middot; <a href="https://pathao.com/privacy/" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</li>
                             </ul>
                             <p><strong>Check Saved Credentials</strong> only checks locally that required fields are filled in. It sends no phone number or authentication request and does not verify live API access. Provider accounts, permissions, charges and rate limits apply separately.</p>
                         </div>
@@ -1145,6 +1167,7 @@ class AFOP_Admin {
                             <h4 style="margin: 0 0 15px; font-size: 15px; color: #0f172a; display: flex; align-items: center; gap: 8px;">
                                 <i class="fa-solid fa-motorcycle" style="color: #ef4444;"></i> Pathao Courier Merchant API Settings
                             </h4>
+                            <p class="description" style="margin: 0 0 16px; padding: 12px 14px; background: #f8fafc; border-left: 3px solid #2563eb;"><?php echo esc_html__('Pathao percentage: Production API access is required. Pathao may return only a customer rating such as New Customer. A rating is not a delivery percentage. Parcel counts and percentages appear only when supplied by Pathao; otherwise they are shown as unavailable. Ask Pathao Merchant Support about an official endpoint and permission for delivery percentages or total, delivered and returned parcel counts.', 'advance-fake-order-protector'); ?></p>
                             <table class="form-table" style="margin: 0;">
                                 <tr>
                                     <th scope="row">Pathao Environment</th>
@@ -1231,7 +1254,7 @@ class AFOP_Admin {
             <div class="afop-copyright-card">
                 <div class="afop-copyright-left">
                     <div class="afop-copyright-title">
-                        <i class="fa-solid fa-shield-halved"></i> <strong><a href="https://www.sarkarit.com/" target="_blank">SARKAR IT</a></strong> Fake protection
+                        <span class="dashicons dashicons-shield-alt" aria-hidden="true"></span> <strong><a href="https://www.sarkarit.com/" target="_blank">SARKAR IT</a></strong> Fake protection
                     </div>
                     <p class="afop-copyright-address"><i class="fa-solid fa-location-dot"></i> Flat No: 4A, House, 9 Main Rd, Dhaka 1207</p>
                 </div>
@@ -1254,12 +1277,9 @@ class AFOP_Admin {
         $table = $wpdb->prefix . 'afop_incomplete_orders';
 
         // Stats
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared operations on plugin-owned recovery/blocklist tables require current records and counts after admin or checkout writes.
-        $total_leads = $wpdb->get_var($wpdb->prepare("SELECT COUNT(id) FROM %i WHERE status = 'incomplete'", $table));
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared operations on plugin-owned recovery/blocklist tables require current records and counts after admin or checkout writes.
-        $total_converted = $wpdb->get_var($wpdb->prepare("SELECT COUNT(id) FROM %i WHERE status = 'converted'", $table));
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared operations on plugin-owned recovery/blocklist tables require current records and counts after admin or checkout writes.
-        $total_recovered = $wpdb->get_var($wpdb->prepare("SELECT COUNT(id) FROM %i WHERE status = 'recovered'", $table));
+        $statuses = AFOP_Incomplete_Orders::get_statuses();
+        $manual_statuses = AFOP_Incomplete_Orders::get_manual_statuses();
+        $counts = AFOP_Incomplete_Orders::get_status_counts();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared operations on plugin-owned recovery/blocklist tables require current records and counts after admin or checkout writes.
         $lost_revenue = $wpdb->get_var($wpdb->prepare("SELECT SUM(cart_total) FROM %i WHERE status = 'incomplete'", $table)) ?: 0.00;
 
@@ -1268,6 +1288,7 @@ class AFOP_Admin {
         $search = isset($_GET['s']) ? sanitize_text_field(wp_unslash($_GET['s'])) : '';
         // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only admin navigation/search; menu capability controls access, mutations have nonces.
         $filter_status = isset($_GET['status_filter']) ? sanitize_text_field(wp_unslash($_GET['status_filter'])) : 'incomplete';
+        if ($filter_status !== 'all' && !isset($statuses[$filter_status])) { $filter_status = 'incomplete'; }
 
         $like = '%' . $wpdb->esc_like($search) . '%';
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared operations on plugin-owned recovery/blocklist tables require current records and counts after admin or checkout writes.
@@ -1278,16 +1299,18 @@ class AFOP_Admin {
         ?>
         <div class="wrap afop-admin-wrap">
             <div class="afop-header-banner">
+                <div class="afop-header-top"><span><?php esc_html_e('SARKAR IT / STORE TOOLS', 'advance-fake-order-protector'); ?></span><span class="afop-version">v<?php echo esc_html(AFOP_VERSION); ?></span></div>
                 <div class="afop-header-content">
-                    <h1><i class="fa-solid fa-cart-arrow-down"></i> Real-Time Incomplete Orders & Abandoned Leads</h1>
-                    <p>কাস্টমার চেকআউটে ১১ ডিজিটের ফোন নম্বর টাইপ করার সাথে সাথে স্বয়ংক্রিয়ভাবে সংগৃহীত লিড সমূহ।</p>
+                    <h1><span class="dashicons dashicons-cart" aria-hidden="true"></span> Real-Time Incomplete Orders & Abandoned Leads</h1>
+                    <p>চেকআউটে ফোন নম্বর দেওয়া কিন্তু অর্ডার সম্পন্ন না করা গ্রাহকদের তথ্য দেখুন, যোগাযোগ করুন এবং স্ট্যাটাস পরিবর্তন করুন।</p>
                 </div>
             </div>
+            <hr class="wp-header-end">
 
             <!-- Stats Bar -->
             <div class="afop-stats-row">
                 <div class="afop-stat-card warning">
-                    <span class="afop-stat-num"><?php echo intval($total_leads); ?></span>
+                    <span class="afop-stat-num" data-afop-count="incomplete"><?php echo intval($counts['incomplete']); ?></span>
                     <span class="afop-stat-label"><i class="fa-solid fa-cart-shopping"></i> Pending Incomplete</span>
                 </div>
                 <div class="afop-stat-card danger">
@@ -1295,11 +1318,11 @@ class AFOP_Admin {
                     <span class="afop-stat-label"><i class="fa-solid fa-sack-dollar"></i> Potential Lost Value</span>
                 </div>
                 <div class="afop-stat-card success">
-                    <span class="afop-stat-num"><?php echo intval($total_converted); ?></span>
+                    <span class="afop-stat-num" data-afop-count="converted"><?php echo intval($counts['converted']); ?></span>
                     <span class="afop-stat-label"><i class="fa-solid fa-circle-check"></i> Converted to Orders</span>
                 </div>
                 <div class="afop-stat-card info">
-                    <span class="afop-stat-num"><?php echo intval($total_recovered); ?></span>
+                    <span class="afop-stat-num" data-afop-count="recovered"><?php echo intval($counts['recovered']); ?></span>
                     <span class="afop-stat-label"><i class="fa-solid fa-hand-holding-dollar"></i> Manually Recovered</span>
                 </div>
             </div>
@@ -1307,9 +1330,9 @@ class AFOP_Admin {
             <!-- Filter & Search Bar -->
             <div class="tablenav top" style="margin-top: 15px; display: flex; justify-content: space-between; align-items: center;">
                 <ul class="subsubsub" style="margin: 0;">
-                    <li><a href="?page=afop-incomplete-orders&status_filter=incomplete" class="<?php echo $filter_status === 'incomplete' ? 'current' : ''; ?>">Pending Incomplete <span class="count">(<?php echo intval($total_leads); ?>)</span></a> |</li>
-                    <li><a href="?page=afop-incomplete-orders&status_filter=converted" class="<?php echo $filter_status === 'converted' ? 'current' : ''; ?>">Converted <span class="count">(<?php echo intval($total_converted); ?>)</span></a> |</li>
-                    <li><a href="?page=afop-incomplete-orders&status_filter=recovered" class="<?php echo $filter_status === 'recovered' ? 'current' : ''; ?>">Recovered <span class="count">(<?php echo intval($total_recovered); ?>)</span></a> |</li>
+                    <?php foreach ($statuses as $status_key => $status_label): ?>
+                        <li><a href="<?php echo esc_url('?page=afop-incomplete-orders&status_filter=' . $status_key); ?>" class="<?php echo $filter_status === $status_key ? 'current' : ''; ?>"><?php echo esc_html($status_label); ?> <span class="count">(<span data-afop-count="<?php echo esc_attr($status_key); ?>"><?php echo intval($counts[$status_key]); ?></span>)</span></a> |</li>
+                    <?php endforeach; ?>
                     <li><a href="?page=afop-incomplete-orders&status_filter=all" class="<?php echo $filter_status === 'all' ? 'current' : ''; ?>">All Records</a></li>
                 </ul>
 
@@ -1322,7 +1345,7 @@ class AFOP_Admin {
             </div>
 
             <!-- Leads Table -->
-            <table class="wp-list-table widefat fixed striped">
+            <table class="wp-list-table widefat fixed striped" id="afop-leads-table" data-filter="<?php echo esc_attr($filter_status); ?>">
                 <thead>
                     <tr>
                         <th style="width: 220px;">Customer & Contact</th>
@@ -1330,8 +1353,8 @@ class AFOP_Admin {
                         <th>Cart Items</th>
                         <th style="width: 100px;">Total</th>
                         <th style="width: 120px;">Time</th>
-                        <th style="width: 100px;">Status</th>
-                        <th style="width: 160px;">Actions</th>
+                        <th style="width: 140px;">Status</th>
+                        <th style="width: 130px;">Actions</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -1359,7 +1382,7 @@ class AFOP_Admin {
                                     <?php endif; ?>
                                     <div class="afop-quick-contact" style="margin-top: 6px;">
                                         <a href="tel:<?php echo esc_attr($item->phone); ?>" class="button button-small"><i class="fa-solid fa-phone"></i> Call</a>
-                                        <a href="https://wa.me/<?php echo esc_attr($wa_num); ?>?text=<?php echo esc_attr($wa_msg); ?>" target="_blank" class="button button-small afop-btn-whatsapp"><i class="fa-brands fa-whatsapp"></i> WhatsApp</a>
+                                        <a href="https://wa.me/<?php echo esc_attr($wa_num); ?>?text=<?php echo esc_attr($wa_msg); ?>" target="_blank" class="button button-small afop-btn-whatsapp"><span class="dashicons dashicons-format-chat" aria-hidden="true"></span> WhatsApp</a>
                                     </div>
                                 </td>
                                 <td>
@@ -1390,15 +1413,20 @@ class AFOP_Admin {
                                 <td><strong><?php echo wp_kses_post(wc_price($item->cart_total)); ?></strong></td>
                                 <td><small><?php echo esc_html(human_time_diff(strtotime($item->updated_at), current_time('timestamp'))); ?> ago</small></td>
                                 <td>
-                                    <span class="afop-badge-status status-<?php echo esc_attr($item->status); ?>">
-                                        <?php echo esc_html(ucfirst($item->status)); ?>
-                                    </span>
+                                    <?php if (isset($manual_statuses[$item->status])): ?>
+                                        <select class="afop-lead-status status-<?php echo esc_attr($item->status); ?>" data-id="<?php echo esc_attr($item->id); ?>" data-current="<?php echo esc_attr($item->status); ?>" aria-label="<?php esc_attr_e('Lead status', 'advance-fake-order-protector'); ?>" autocomplete="off">
+                                            <?php foreach ($manual_statuses as $status_key => $status_label): ?>
+                                                <option value="<?php echo esc_attr($status_key); ?>" <?php selected($item->status, $status_key); ?>><?php echo esc_html($status_label); ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    <?php else: ?>
+                                        <span class="afop-badge-status status-<?php echo esc_attr($item->status); ?>">
+                                            <?php echo esc_html(isset($statuses[$item->status]) ? $statuses[$item->status] : ucfirst($item->status)); ?>
+                                        </span>
+                                    <?php endif; ?>
                                 </td>
                                 <td>
                                     <button type="button" class="button button-small afop-check-courier-btn" data-phone="<?php echo esc_attr($item->phone); ?>" data-name="<?php echo esc_attr($item->name); ?>"><i class="fa-solid fa-chart-pie"></i> Ratio</button>
-                                    <?php if ($item->status === 'incomplete'): ?>
-                                        <button type="button" class="button button-small afop-btn-mark-recovered" data-id="<?php echo esc_attr($item->id); ?>" title="Mark Recovered"><i class="fa-solid fa-check"></i></button>
-                                    <?php endif; ?>
                                     <button type="button" class="button button-small button-link-delete afop-btn-delete-lead" data-id="<?php echo esc_attr($item->id); ?>" title="Delete"><i class="fa-solid fa-trash-can"></i></button>
                                 </td>
                             </tr>
@@ -1433,11 +1461,13 @@ class AFOP_Admin {
         ?>
         <div class="wrap afop-admin-wrap">
             <div class="afop-header-banner">
+                <div class="afop-header-top"><span><?php esc_html_e('SARKAR IT / STORE TOOLS', 'advance-fake-order-protector'); ?></span><span class="afop-version">v<?php echo esc_html(AFOP_VERSION); ?></span></div>
                 <div class="afop-header-content">
-                    <h1><i class="fa-solid fa-ban"></i> Blocklist Manager (IP & Phone Blacklist)</h1>
+                    <h1><span class="dashicons dashicons-shield" aria-hidden="true"></span> Blocklist Manager (IP & Phone Blacklist)</h1>
                     <p>Manage blocked phone numbers and IP addresses. Blocked entries cannot complete checkout.</p>
                 </div>
             </div>
+            <hr class="wp-header-end">
 
             <!-- Action Toolbar: Bulk Block, Export CSV, Import CSV -->
             <div class="afop-toolbar-row">
@@ -1462,7 +1492,7 @@ class AFOP_Admin {
                     </select>
                     <input type="text" id="afop-new-block-value" placeholder="e.g. 017XXXXXXXX or 103.xxx.xxx.xxx" required class="regular-text">
                     <input type="text" id="afop-new-block-reason" placeholder="Reason (e.g. Fake order / Return fraud)" class="regular-text">
-                    <button type="submit" class="button button-primary"><i class="fa-solid fa-ban"></i> Block Now</button>
+                    <button type="submit" class="button button-primary"><span class="dashicons dashicons-shield" aria-hidden="true"></span> Block Now</button>
                 </form>
             </div>
 
@@ -1484,7 +1514,7 @@ class AFOP_Admin {
                     <div style="margin-bottom: 10px;">
                         <input type="text" id="afop-bulk-block-reason" placeholder="Reason for bulk block (Optional)" class="large-text">
                     </div>
-                    <button type="submit" class="button button-primary"><i class="fa-solid fa-ban"></i> Bulk Block All</button>
+                    <button type="submit" class="button button-primary"><span class="dashicons dashicons-shield" aria-hidden="true"></span> Bulk Block All</button>
                     <button type="button" class="button" id="afop-cancel-bulk-btn">Cancel</button>
                 </form>
             </div>

@@ -3,24 +3,10 @@
 if (!defined('ABSPATH')) { exit; }
 
 class AFOP_Blocks {
-    const CONSENT_FIELD = 'afop/recovery-consent';
-
     public function __construct() {
-        add_action('woocommerce_init', array($this, 'register_consent'));
         add_action('woocommerce_store_api_checkout_update_order_from_request', array($this, 'validate_request'), 5, 2);
         add_action('woocommerce_store_api_checkout_order_processed', array($this, 'validate_order'), 5);
         add_action('woocommerce_store_api_checkout_order_processed', array($this, 'record_order'), 20);
-    }
-
-    public function register_consent() {
-        if (get_option('afop_enable_incomplete_capture', 'no') !== 'yes' || !function_exists('woocommerce_register_additional_checkout_field')) { return; }
-        woocommerce_register_additional_checkout_field(array(
-            'id' => self::CONSENT_FIELD,
-            'label' => __('I agree that this store may save my contact details and cart before I place an order, to help me complete my purchase.', 'advance-fake-order-protector'),
-            'location' => 'order',
-            'type' => 'checkbox',
-            'required' => false,
-        ));
     }
 
     public function validate_request($order, $request) {
@@ -62,10 +48,5 @@ class AFOP_Blocks {
         $plugin = afop_get_plugin();
         $plugin->repeat_order->log_placed_order($order->get_id(), array(), $order);
         $plugin->incomplete_orders->handle_order_converted($order->get_id(), array(), $order);
-        // Retain consent on this order, but require a fresh choice for the next cart.
-        if (get_option('afop_enable_incomplete_capture', 'no') === 'yes' && WC()->customer) {
-            WC()->customer->update_meta_data(\Automattic\WooCommerce\Blocks\Domain\Services\CheckoutFields::OTHER_FIELDS_PREFIX . self::CONSENT_FIELD, '0');
-            WC()->customer->save();
-        }
     }
 }

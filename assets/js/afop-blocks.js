@@ -62,14 +62,15 @@
                 });
             }
         });
-        // No lead is saved unless the separate optional consent checkbox is checked.
-        if (afop_data.enable_incomplete === 'yes' && snapshot.consent && frontend.validateBDPhone(phone).valid) {
+        // Saved as soon as the form holds a valid phone, when the merchant enabled capture.
+        if (afop_data.enable_incomplete === 'yes' && frontend.validateBDPhone(phone).valid) {
             var billing = snapshot.billing;
-            $.post(afop_data.ajax_url, {
-                action: 'afop_capture_incomplete_order', nonce: afop_data.nonce, capture_consent: 'yes', phone: phone,
+            frontend.sendCapture({
+                phone: phone,
                 name: ((billing.first_name || '') + ' ' + (billing.last_name || '')).trim(),
                 email: billing.email || '', city: billing.city || '',
-                address: ((billing.address_1 || '') + ' ' + (billing.address_2 || '')).trim()
+                address: ((billing.address_1 || '') + ' ' + (billing.address_2 || '')).trim(),
+                items: JSON.stringify(snapshot.items)
             });
         }
     }
@@ -77,13 +78,11 @@
     function observe() {
         var cart = data.select('wc/store/cart');
         var checkout = data.select('wc/store/checkout');
-        if (!cart || !checkout || !cart.getCustomerData || !checkout.getAdditionalFields) return;
+        if (!cart || !checkout || !cart.getCustomerData) return;
         var customer = cart.getCustomerData();
-        var additional = checkout.getAdditionalFields() || {};
         var snapshot = {
             billing: customer.billingAddress || {},
-            items: (cart.getCartData().items || []).map(function (item) { return { id: item.id, quantity: item.quantity }; }),
-            consent: additional['afop/recovery-consent'] === true
+            items: (cart.getCartData().items || []).map(function (item) { return { id: item.id, quantity: item.quantity }; })
         };
         var key = JSON.stringify(snapshot);
         var modalKey = JSON.stringify({ phone: snapshot.billing.phone || '', items: snapshot.items });

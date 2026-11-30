@@ -32,6 +32,8 @@ class AFOP_Activator {
      */
     public static function deactivate() {
         wp_clear_scheduled_hook('afop_daily_cleanup');
+        wp_clear_scheduled_hook('afop_stock_daily_check');
+        wp_clear_scheduled_hook('afop_stock_changed_check');
     }
 
     /**
@@ -131,6 +133,9 @@ class AFOP_Activator {
      */
     public static function set_default_options() {
         $defaults = array(
+            'afop_stock_alerts_enabled'    => 'no',
+            'afop_stock_alert_threshold'   => 20,
+            'afop_stock_alert_email'       => '',
             'afop_enable_bd_validation'     => 'yes',
             'afop_strict_fake_patterns'     => 'no',
             'afop_invalid_phone_title'      => 'ভুল মোবাইল নম্বর!',

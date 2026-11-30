@@ -16,11 +16,18 @@
         repeatConfirmed: false,
         leadCaptured: false,
         typingTimer: null,
-        debounceInterval: 600,
+        debounceInterval: 300,
+        lastCapture: '',
+        captureActive: false,
+        captureQueued: null,
 
         init: function () {
             this.bindEvents();
-            if (!afop_data.is_blocks_checkout) this.checkClientBlockedOnLoad();
+            if (!afop_data.is_blocks_checkout) {
+                this.checkClientBlockedOnLoad();
+                // Number already in the form from a saved account or browser autofill
+                if (afop_data.is_checkout) this.handlePhoneTyping(this.getPhoneValue());
+            }
         },
 
         bindEvents: function () {
@@ -40,8 +47,9 @@
                 self.handlePhoneTyping($(this).val());
             });
 
-            $(document).on('change', '#afop-recovery-consent', function () {
-                if (this.checked) self.handlePhoneTyping(self.getPhoneValue());
+            // Keep the lead up to date when the other fields are filled after the phone
+            $(document).on('input change', '#billing_first_name, #billing_last_name, #billing_email, #billing_address_1, #billing_address_2, #billing_city', function () {
+                self.handlePhoneTyping(self.getPhoneValue());
             });
 
             // Checkout Form Submission Interception
@@ -129,27 +137,35 @@
         },
 
         captureIncompleteOrder: function (phone) {
-            if (!$('#afop-recovery-consent').is(':checked')) return;
-            var name = $.trim($('#billing_first_name').val() + ' ' + ($('#billing_last_name').val() || ''));
+            var name = $.trim(($('#billing_first_name').val() || '') + ' ' + ($('#billing_last_name').val() || ''));
             var email = $('#billing_email').val() || '';
-            var address = $('#billing_address_1').val() || '';
+            var address = $.trim(($('#billing_address_1').val() || '') + ' ' + ($('#billing_address_2').val() || ''));
             var city = $('#billing_city').val() || '';
+            this.sendCapture({ phone: phone, name: name, email: email, address: address, city: city });
+        },
+
+        // One request at a time, so a slow first save cannot create a second lead
+        sendCapture: function (lead) {
+            var self = this;
+            if (this.captureActive) { this.captureQueued = lead; return; }
+            var snapshot = JSON.stringify(lead);
+            if (snapshot === this.lastCapture) return;
+            this.lastCapture = snapshot;
+            this.captureActive = true;
 
             $.ajax({
                 url: afop_data.ajax_url,
                 type: 'POST',
-                data: {
-                    action: 'afop_capture_incomplete_order',
-                    nonce: afop_data.nonce,
-                    phone: phone,
-                    name: name,
-                    email: email,
-                    address: address,
-                    city: city,
-                    capture_consent: 'yes'
+                data: $.extend({ action: 'afop_capture_incomplete_order', nonce: afop_data.nonce }, lead),
+                error: function () {
+                    // Let the next field change retry
+                    self.lastCapture = '';
                 },
-                success: function (res) {
-                    // Captured silently
+                complete: function () {
+                    var queued = self.captureQueued;
+                    self.captureActive = false;
+                    self.captureQueued = null;
+                    if (queued) self.sendCapture(queued);
                 }
             });
         },
@@ -173,6 +189,9 @@
 
         handleCheckoutSubmission: function () {
             var self = this;
+            // No pending save may run after the order is sent
+            clearTimeout(this.typingTimer);
+            this.captureQueued = null;
             var phone = this.getPhoneValue();
 
             // 1. Check Phone validity

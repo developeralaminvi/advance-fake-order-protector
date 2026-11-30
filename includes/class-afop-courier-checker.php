@@ -277,116 +277,137 @@ class AFOP_Courier_Checker {
         return $body['access_token'];
     }
 
-    /**
-     * Fetch customer fraud & delivery ratio stats from Pathao Courier API
-     */
+    /** Fetch the production merchant customer-rating report. */
     private static function fetch_pathao_stats($phone) {
-        $token = self::get_pathao_access_token();
-
-        if (is_wp_error($token)) {
-            return array(
-                'success' => false,
-                'message' => $token->get_error_message()
-            );
-        }
-
-        $clean_phone = preg_replace('/[^0-9]/', '', $phone);
-        if (substr($clean_phone, 0, 2) === '88' && strlen($clean_phone) === 13) {
-            $clean_phone = substr($clean_phone, 2);
-        }
-
         $base_url = rtrim(trim(get_option('afop_pathao_base_url', 'https://courier-api-sandbox.pathao.com')), '/');
-        $endpoint = $base_url . '/aladdin/api/v1/user/success-rate';
-
-        $response = wp_safe_remote_post($endpoint, array(
-            'headers' => array(
-                'Authorization' => 'Bearer ' . $token,
-                'Content-Type'  => 'application/json',
-                'Accept'        => 'application/json'
-            ),
-            'body'    => wp_json_encode(array('phone' => $clean_phone)),
-            'timeout' => 15,
-                'redirection' => 0
-        ));
-
-        if (is_wp_error($response)) {
-            return array(
-                'success' => false,
-                'message' => 'Pathao API Error: ' . $response->get_error_message()
-            );
+        if ($base_url !== 'https://api-hermes.pathao.com') {
+            return array('success' => false, 'message' => __('Pathao customer ratings require the Production / Live environment. Sandbox credentials cannot retrieve live customer history.', 'advance-fake-order-protector'));
         }
-
-        $code = wp_remote_retrieve_response_code($response);
-        $body = json_decode(wp_remote_retrieve_body($response), true);
-
-        if ($code === 401) {
-            delete_option('afop_pathao_token_data');
-            return array(
-                'success' => false,
-                'message' => __('Pathao token expired. Please try again.', 'advance-fake-order-protector')
-            );
+        $token = self::get_pathao_access_token();
+        if (is_wp_error($token)) {
+            return array('success' => false, 'message' => $token->get_error_message());
         }
-
-        if ($code !== 200 || !is_array($body)) {
-            return array('success' => false, 'message' => __('Pathao returned an invalid response. Please check your account and try again.', 'advance-fake-order-protector'));
+        $clean_phone = AFOP_Validator::normalize_phone($phone);
+        if (empty($clean_phone)) {
+            return array('success' => false, 'message' => __('Invalid phone number provided.', 'advance-fake-order-protector'));
         }
-        return self::format_pathao_response($clean_phone, $body);
+        // Customer ratings use the merchant API, not the Aladdin shipment API.
+        $endpoint = 'https://merchant.pathao.com/api/v1/user/success';
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $response = wp_safe_remote_post($endpoint, array(
+                'headers' => array('Authorization' => 'Bearer ' . $token, 'Content-Type' => 'application/json', 'Accept' => 'application/json'),
+                'body' => wp_json_encode(array('phone' => $clean_phone)),
+                'timeout' => 15,
+                'redirection' => 0,
+            ));
+            if (is_wp_error($response)) {
+                return array('success' => false, 'message' => __('Pathao could not be reached. Please try again later.', 'advance-fake-order-protector'));
+            }
+            $code = (int) wp_remote_retrieve_response_code($response);
+            $body = json_decode(wp_remote_retrieve_body($response), true);
+            $unauthorized = $code === 401 || ($code === 200 && is_array($body) && self::pathao_response_failed($body) && isset($body['message']) && is_string($body['message']) && preg_match('/unauthori[sz]ed|token.*(?:expired|invalid)/i', $body['message']));
+            if ($unauthorized && $attempt === 0) {
+                delete_option('afop_pathao_token_data');
+                $token = self::get_pathao_access_token();
+                if (is_wp_error($token)) {
+                    return array('success' => false, 'message' => $token->get_error_message());
+                }
+                continue;
+            }
+            if ($unauthorized || $code === 403) {
+                return array('success' => false, 'message' => __('Pathao rejected the customer-rating request. Re-save your credentials or confirm customer-rating API access with Pathao.', 'advance-fake-order-protector'));
+            }
+            if ($code !== 200 || !is_array($body) || self::pathao_response_failed($body)) {
+                return array('success' => false, 'message' => __('Pathao could not provide a customer report. Please try again later.', 'advance-fake-order-protector'));
+            }
+            return self::format_pathao_response($clean_phone, $body);
+        }
+        return array('success' => false, 'message' => __('Pathao could not provide a customer report.', 'advance-fake-order-protector'));
     }
 
-    /**
-     * Standardize Pathao API response into unified schema
-     */
-    private static function format_pathao_response($phone, $raw) {
-        $total_orders = 0;
-        $delivered    = 0;
-        $returned     = 0;
-        $risk_level   = 'safe';
-        $couriers     = array();
-
-        if (!empty($raw['data'])) {
-            $data = $raw['data'];
-            $total_orders = isset($data['total_orders']) ? intval($data['total_orders']) : (isset($data['total_parcel']) ? intval($data['total_parcel']) : 0);
-            $delivered    = isset($data['delivered_orders']) ? intval($data['delivered_orders']) : (isset($data['delivered']) ? intval($data['delivered']) : (isset($data['success_parcel']) ? intval($data['success_parcel']) : 0));
-            $returned     = isset($data['returned_orders']) ? intval($data['returned_orders']) : (isset($data['returned']) ? intval($data['returned']) : (isset($data['cancelled_parcel']) ? intval($data['cancelled_parcel']) : 0));
+    /** Pathao may return an application-level error with HTTP 200. */
+    private static function pathao_response_failed($data) {
+        if (isset($data['success']) && in_array($data['success'], array(false, 0, '0', 'false'), true)) {
+            return true;
         }
-
-        if ($total_orders == 0 && ($delivered > 0 || $returned > 0)) {
-            $total_orders = $delivered + $returned;
+        if (!empty($data['error']) || !empty($data['errors'])) {
+            return true;
         }
-
-        $delivery_rate = ($total_orders > 0) ? round(($delivered / $total_orders) * 100, 1) : 0;
-        $return_rate   = ($total_orders > 0) ? round(($returned / $total_orders) * 100, 1) : 0;
-
-        if ($total_orders > 0) {
-            if ($return_rate >= 30 || $delivery_rate < 65) {
-                $risk_level = 'high';
-            } elseif ($return_rate >= 15 || $delivery_rate < 80) {
-                $risk_level = 'medium';
+        foreach (array('code', 'status') as $key) {
+            if (isset($data[$key]) && is_numeric($data[$key]) && (int) $data[$key] >= 400) {
+                return true;
             }
         }
+        return isset($data['type']) && is_string($data['type']) && in_array(strtolower($data['type']), array('error', 'failed'), true);
+    }
 
-        $couriers[] = array(
-            'name'      => 'Pathao Courier',
-            'data_type' => 'delivery',
-            'total'     => $total_orders,
-            'delivered' => $delivered,
-            'returned'  => $returned
+    /** Preserve provider ratings without inventing counts or percentage estimates. */
+    private static function format_pathao_response($phone, $raw) {
+        $invalid = array('success' => false, 'message' => __('Pathao returned an unrecognized customer report. No delivery percentage is available.', 'advance-fake-order-protector'));
+        if (!is_array($raw) || self::pathao_response_failed($raw)) {
+            return $invalid;
+        }
+        $data = isset($raw['data']) && is_array($raw['data']) ? $raw['data'] : $raw;
+        if (self::pathao_response_failed($data)) {
+            return $invalid;
+        }
+        $rating = isset($data['customer_rating']) && is_string($data['customer_rating']) ? sanitize_key($data['customer_rating']) : '';
+        $rating_labels = array(
+            'new_customer' => __('New Customer', 'advance-fake-order-protector'),
+            'excellent_customer' => __('Excellent Customer', 'advance-fake-order-protector'),
+            'good_customer' => __('Good Customer', 'advance-fake-order-protector'),
+            'moderate_customer' => __('Moderate Customer', 'advance-fake-order-protector'),
+            'risky_customer' => __('Risky Customer', 'advance-fake-order-protector'),
+            'bad_customer' => __('Bad Customer', 'advance-fake-order-protector'),
         );
-
+        $rating_label = $rating ? ($rating_labels[$rating] ?? __('Customer Rating', 'advance-fake-order-protector')) : '';
+        $total = self::courier_count($data, array('total_orders', 'total_parcel', 'total_parcels', 'total'));
+        $delivered = self::courier_count($data, array('delivered_orders', 'delivered', 'success_parcel'));
+        $returned = self::courier_count($data, array('returned_orders', 'returned', 'cancelled_parcel', 'cancel'));
+        // A provider's explicit show_count=false overrides any hidden placeholder counts.
+        if (isset($data['show_count']) && in_array($data['show_count'], array(false, 0, '0', 'false'), true)) {
+            $total = null;
+            $delivered = null;
+            $returned = null;
+        } elseif (null === $total && null !== $delivered && null !== $returned) {
+            $total = $delivered + $returned;
+        }
+        $rate = self::courier_percent($data, array('success_rate', 'delivery_rate', 'delivery_ratio'));
+        $return_rate = self::courier_percent($data, array('return_rate', 'return_ratio'));
+        if (null === $rate && null !== $delivered && null !== $total) {
+            $rate = $total > 0 ? round($delivered / $total * 100, 1) : null;
+        }
+        if (null === $return_rate && null !== $returned && null !== $total) {
+            $return_rate = $total > 0 ? round($returned / $total * 100, 1) : null;
+        }
+        if (!$rating && null === $rate && null === $total) {
+            return $invalid;
+        }
+        if (null !== $total && ((null !== $delivered && $delivered > $total) || (null !== $returned && $returned > $total))) {
+            return $invalid;
+        }
+        if (null !== $total && null !== $delivered && null !== $returned && $delivered + $returned > $total) {
+            return $invalid;
+        }
+        $risk = 'unknown';
+        if (in_array($rating, array('risky_customer', 'bad_customer'), true)) {
+            $risk = 'high';
+        } elseif ($rating === 'moderate_customer') {
+            $risk = 'medium';
+        } elseif (in_array($rating, array('excellent_customer', 'good_customer'), true)) {
+            $risk = 'safe';
+        } elseif (!$rating && null !== $rate && 0 !== $total) {
+            $risk = $rate < 65 || (null !== $return_rate && $return_rate >= 30) ? 'high' : ($rate < 80 || (null !== $return_rate && $return_rate >= 15) ? 'medium' : 'safe');
+        }
+        $type = $rating && null === $total ? 'rating' : 'delivery';
+        $notice = $type === 'rating' ? __('Pathao supplied a customer rating. Parcel counts and delivery percentages are shown only when provided by Pathao.', 'advance-fake-order-protector') : '';
         return array(
-            'success'        => true,
-            'phone'          => $phone,
-            'provider'       => 'Pathao Courier API',
-            'provider_key'   => 'pathao',
-            'total_orders'   => $total_orders,
-            'delivered'      => $delivered,
-            'returned'       => $returned,
-            'cancelled'      => $returned,
-            'delivery_rate'  => $delivery_rate,
-            'return_rate'    => $return_rate,
-            'risk_level'     => $risk_level,
-            'couriers'       => $couriers,
-            'raw_data'       => $raw
+            'success' => true, 'phone' => $phone, 'provider' => 'Pathao Courier API', 'provider_key' => 'pathao',
+            'total_orders' => $total, 'delivered' => $delivered, 'returned' => $returned, 'cancelled' => $returned,
+            'delivery_rate' => $rate, 'return_rate' => $return_rate, 'risk_level' => $risk,
+            'data_type' => $type, 'customer_rating' => $rating, 'rating_label' => $rating_label, 'report_notice' => $notice,
+            '_afop_pathao_schema' => 2, 'pathao_environment' => get_option('afop_pathao_base_url', 'https://courier-api-sandbox.pathao.com'),
+            'couriers' => array(array('name' => 'Pathao Courier', 'data_type' => $type, 'total' => $total, 'delivered' => $delivered, 'returned' => $returned, 'delivery_rate' => $rate, 'success_rate' => $rate, 'customer_rating' => $rating, 'rating_label' => $rating_label, 'risk_level' => $risk)),
         );
     }
 
@@ -450,12 +471,13 @@ class AFOP_Courier_Checker {
             );
         }
 
-        $endpoint = 'https://api.steadfast.com.bd/api/v1/fraud_check/' . $phone;
+        $endpoint = 'https://portal.packzy.com/api/v1/fraud_check/score/' . rawurlencode($phone);
 
         $response = wp_safe_remote_get($endpoint, array(
             'headers' => array(
                 'Api-Key'     => $api_key,
                 'Secret-Key'  => $secret_key,
+                'Accept'      => 'application/json',
                 'Content-Type'=> 'application/json'
             ),
             'timeout' => 15,
@@ -472,14 +494,82 @@ class AFOP_Courier_Checker {
         $code = wp_remote_retrieve_response_code($response);
         $body = json_decode(wp_remote_retrieve_body($response), true);
 
-        if ($code !== 200 || empty($body)) {
+        if ($code !== 200 || !is_array($body) || empty($body)) {
             return array(
                 'success' => false,
-                'message' => isset($body['message']) ? $body['message'] : __('Steadfast API error response.', 'advance-fake-order-protector')
+                /* translators: %d: HTTP response status code. */
+                'message' => sprintf(__('Steadfast request failed (HTTP %d). Check your credentials and courier access.', 'advance-fake-order-protector'), $code)
             );
         }
 
-        return self::format_courier_response($phone, 'Steadfast', $body);
+        return self::format_steadfast_response($phone, $body);
+    }
+
+    /** Read exact counts without turning ranges, nulls or percentages into counts. */
+    private static function courier_count($data, $keys) {
+        foreach ($keys as $key) {
+            if (isset($data[$key]) && is_scalar($data[$key]) && !is_bool($data[$key]) && preg_match('/^\d+$/D', (string) $data[$key])) {
+                return min(PHP_INT_MAX, (int) $data[$key]);
+            }
+        }
+        return null;
+    }
+
+    /** Read a provider percentage, preserving an explicitly supplied zero. */
+    private static function courier_percent($data, $keys) {
+        foreach ($keys as $key) {
+            if (!isset($data[$key]) || !is_scalar($data[$key]) || is_bool($data[$key])) {
+                continue;
+            }
+            $value = rtrim(trim((string) $data[$key]), '%');
+            if (is_numeric($value) && (float) $value >= 0 && (float) $value <= 100) {
+                return round((float) $value, 1);
+            }
+        }
+        return null;
+    }
+
+    /** Normalize the current Steadfast Score API and its legacy count fields. */
+    private static function format_steadfast_response($phone, $raw) {
+        if ((isset($raw['success']) && false === $raw['success']) || (isset($raw['status']) && (is_numeric($raw['status']) ? (int) $raw['status'] >= 400 : in_array(strtolower((string) $raw['status']), array('error', 'failed', 'unauthorized'), true)))) {
+            return array('success' => false, 'message' => __('Steadfast could not provide a report. Check your credentials and courier access.', 'advance-fake-order-protector'));
+        }
+        $data = isset($raw['data']) && is_array($raw['data']) ? $raw['data'] : $raw;
+        $total = self::courier_count($data, array('total_parcels', 'total_parcel', 'total_orders', 'volume_range'));
+        $delivered = self::courier_count($data, array('delivered_count', 'total_delivered', 'success_parcel', 'delivered'));
+        $returned = self::courier_count($data, array('cancelled_count', 'total_cancelled', 'cancelled_parcel', 'returned', 'cancelled'));
+        $rate = self::courier_percent($data, array('delivery_ratio', 'success_ratio', 'delivery_rate'));
+        $return_rate = self::courier_percent($data, array('return_ratio', 'cancellation_ratio', 'return_rate'));
+        // total_reports counts fraud reports, never parcel volume.
+        if (null === $total && null !== $delivered && null !== $returned && empty($data['volume_range'])) {
+            $total = $delivered + $returned;
+        }
+        if (null === $rate && null !== $total && null !== $delivered) {
+            $rate = $total > 0 ? round($delivered / $total * 100, 1) : 0;
+        }
+        if (null === $return_rate && null !== $total && null !== $returned) {
+            $return_rate = $total > 0 ? round($returned / $total * 100, 1) : 0;
+        }
+        if ((null === $rate && null === $total) || (null !== $total && ((null !== $delivered && $delivered > $total) || (null !== $returned && $returned > $total)))) {
+            return array('success' => false, 'message' => __('Steadfast returned an unrecognized report. Please try again later.', 'advance-fake-order-protector'));
+        }
+        $risk = 'unknown';
+        if (null !== $rate && 0 !== $total) {
+            $risk = 'safe';
+            if ($rate < 60 || (null !== $return_rate && $return_rate >= 35)) {
+                $risk = 'high';
+            } elseif ($rate < 80 || (null !== $return_rate && $return_rate >= 15)) {
+                $risk = 'medium';
+            }
+        }
+        $volume = isset($data['volume_range']) && is_scalar($data['volume_range']) ? sanitize_text_field((string) $data['volume_range']) : '';
+        return array(
+            'success' => true, 'phone' => $phone, 'provider' => 'Steadfast', 'provider_key' => 'steadfast',
+            'total_orders' => $total, 'delivered' => $delivered, 'returned' => $returned, 'cancelled' => 0,
+            'volume_range' => $volume, 'delivery_rate' => $rate, 'return_rate' => $return_rate,
+            'risk_level' => $risk, '_afop_steadfast_schema' => 2,
+            'couriers' => array(array('name' => 'Steadfast', 'data_type' => 'delivery', 'total' => $total, 'delivered' => $delivered, 'returned' => $returned, 'volume_range' => $volume, 'delivery_rate' => $rate)),
+        );
     }
 
     /**
@@ -594,7 +684,14 @@ class AFOP_Courier_Checker {
         ));
 
         if ($row && !empty($row->raw_response)) {
-            return json_decode($row->raw_response, true);
+            $stats = json_decode($row->raw_response, true);
+            if ($provider === 'steadfast' && (!is_array($stats) || empty($stats['_afop_steadfast_schema']) || 2 !== $stats['_afop_steadfast_schema'])) {
+                return null;
+            }
+            if ($provider === 'pathao' && (!is_array($stats) || ($stats['_afop_pathao_schema'] ?? 0) !== 2 || ($stats['pathao_environment'] ?? '') !== get_option('afop_pathao_base_url', 'https://courier-api-sandbox.pathao.com'))) {
+                return null;
+            }
+            return $stats;
         }
 
         return null;

@@ -21,7 +21,41 @@ class AFOP_Incomplete_Orders {
 
         // Admin AJAX Actions
         add_action('wp_ajax_afop_delete_incomplete_ajax', array($this, 'ajax_delete_incomplete'));
-        add_action('wp_ajax_afop_mark_recovered_ajax', array($this, 'ajax_mark_recovered'));
+        add_action('wp_ajax_afop_set_lead_status_ajax', array($this, 'ajax_set_lead_status'));
+    }
+
+    /**
+     * Statuses staff can assign. 'converted' is set only by a placed order.
+     */
+    public static function get_manual_statuses() {
+        return array(
+            'incomplete' => __('Pending', 'advance-fake-order-protector'),
+            'called'     => __('Called', 'advance-fake-order-protector'),
+            'confirmed'  => __('Confirmed', 'advance-fake-order-protector'),
+            'cancelled'  => __('Cancelled', 'advance-fake-order-protector'),
+            'recovered'  => __('Recovered', 'advance-fake-order-protector'),
+        );
+    }
+
+    /**
+     * Every status, in display order
+     */
+    public static function get_statuses() {
+        return self::get_manual_statuses() + array('converted' => __('Converted', 'advance-fake-order-protector'));
+    }
+
+    /**
+     * Number of leads in every status
+     */
+    public static function get_status_counts() {
+        global $wpdb;
+        $counts = array_fill_keys(array_keys(self::get_statuses()), 0);
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared operations on plugin-owned recovery/blocklist tables require current records and counts after admin or checkout writes.
+        $rows = $wpdb->get_results($wpdb->prepare("SELECT status, COUNT(id) AS total FROM %i GROUP BY status", $wpdb->prefix . 'afop_incomplete_orders'));
+        foreach ($rows as $row) {
+            if (isset($counts[$row->status])) { $counts[$row->status] = (int) $row->total; }
+        }
+        return $counts;
     }
 
     /**
@@ -34,20 +68,23 @@ class AFOP_Incomplete_Orders {
             wp_send_json_error(array('message' => 'Incomplete capture disabled.'));
         }
 
-        if (empty($_POST['capture_consent']) || $_POST['capture_consent'] !== 'yes') {
-            wp_send_json_error(array('message' => 'Checkout recovery consent is required.'), 403);
-        }
         if (!function_exists('WC') || !WC()->session || !WC()->cart || WC()->cart->is_empty()) {
             wp_send_json_error(array('message' => 'An active cart is required.'), 400);
         }
         WC()->session->set_customer_session_cookie(true);
         $session_key = hash_hmac('sha256', (string) WC()->session->get_customer_id(), wp_salt('auth'));
-        $rate_key = 'afop_capture_' . md5(AFOP_Blocklist::get_client_ip());
-        $attempts = (int) get_transient($rate_key);
-        if ($attempts >= 60) {
-            wp_send_json_error(array('message' => 'Please try again later.'), 429);
+        // Mobile operators share IPs between customers, so the IP limit is wider than the session limit.
+        $limits = array(
+            'afop_capture_s_' . md5($session_key) => 60,
+            'afop_capture_' . md5(AFOP_Blocklist::get_client_ip()) => 300,
+        );
+        foreach ($limits as $rate_key => $limit) {
+            $attempts = (int) get_transient($rate_key);
+            if ($attempts >= $limit) {
+                wp_send_json_error(array('message' => 'Please try again later.'), 429);
+            }
+            set_transient($rate_key, $attempts + 1, HOUR_IN_SECONDS);
         }
-        set_transient($rate_key, $attempts + 1, HOUR_IN_SECONDS);
 
         $phone = isset($_POST['phone']) ? sanitize_text_field(wp_unslash($_POST['phone'])) : '';
 
@@ -95,10 +132,10 @@ class AFOP_Incomplete_Orders {
         $table = $wpdb->prefix . 'afop_incomplete_orders';
         $client_ip = AFOP_Blocklist::get_client_ip();
 
-        // Check if an incomplete record already exists for this phone or session
+        // Update the open lead of this phone and session, keeping a status set by staff
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared operations on plugin-owned recovery/blocklist tables require current records and counts after admin or checkout writes.
         $existing = $wpdb->get_row($wpdb->prepare(
-            "SELECT id, status FROM %i WHERE phone = %s AND session_key = %s AND status = 'incomplete' ORDER BY id DESC LIMIT 1", $table,
+            "SELECT id, status FROM %i WHERE phone = %s AND session_key = %s AND status IN ('incomplete', 'called') ORDER BY id DESC LIMIT 1", $table,
             $normalized_phone,
             $session_key
         ));
@@ -168,19 +205,14 @@ class AFOP_Incomplete_Orders {
         global $wpdb;
         $table = $wpdb->prefix . 'afop_incomplete_orders';
 
-        // Update all incomplete records for this phone to converted
+        // Convert every lead of this phone that staff has not closed
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared operations on plugin-owned recovery/blocklist tables require current records and counts after admin or checkout writes.
-        $wpdb->update(
-            $table,
-            array(
-                'status'     => 'converted',
-                'order_id'   => $order_id,
-                'updated_at' => current_time('mysql')
-            ),
-            array('phone' => $phone, 'status' => 'incomplete'),
-            array('%s', '%d', '%s'),
-            array('%s', '%s')
-        );
+        $wpdb->query($wpdb->prepare(
+            "UPDATE %i SET status = 'converted', order_id = %d, updated_at = %s WHERE phone = %s AND status IN ('incomplete', 'called', 'confirmed')", $table,
+            $order_id,
+            current_time('mysql'),
+            $phone
+        ));
     }
 
     /**
@@ -207,31 +239,50 @@ class AFOP_Incomplete_Orders {
     }
 
     /**
-     * Admin AJAX to mark incomplete record as recovered
+     * Admin AJAX to change the status of a lead
      */
-    public function ajax_mark_recovered() {
+    public function ajax_set_lead_status() {
         check_ajax_referer('afop_admin_nonce', 'nonce');
 
         if (!current_user_can('manage_woocommerce')) {
-            wp_send_json_error(array('message' => 'Unauthorized.'));
+            wp_send_json_error(array('message' => __('Unauthorized.', 'advance-fake-order-protector')), 403);
         }
 
-        $id = isset($_POST['id']) ? intval($_POST['id']) : 0;
-        if (!$id) {
-            wp_send_json_error(array('message' => 'Invalid ID.'));
+        $id = isset($_POST['id']) ? absint($_POST['id']) : 0;
+        $status = isset($_POST['status']) ? sanitize_key(wp_unslash($_POST['status'])) : '';
+        $statuses = self::get_manual_statuses();
+        if (!$id || !isset($statuses[$status])) {
+            wp_send_json_error(array('message' => __('Invalid lead or status.', 'advance-fake-order-protector')), 400);
         }
 
         global $wpdb;
         $table = $wpdb->prefix . 'afop_incomplete_orders';
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared operations on plugin-owned recovery/blocklist tables require current records and counts after admin or checkout writes.
-        $wpdb->update(
-            $table,
-            array('status' => 'recovered', 'updated_at' => current_time('mysql')),
-            array('id' => $id),
-            array('%s', '%s'),
-            array('%d')
-        );
+        $current = $wpdb->get_var($wpdb->prepare("SELECT status FROM %i WHERE id = %d", $table, $id));
+        if ($current === null) {
+            wp_send_json_error(array('message' => __('This lead no longer exists.', 'advance-fake-order-protector')), 404);
+        }
+        if ($current === 'converted') {
+            wp_send_json_error(array('message' => __('This lead already became an order.', 'advance-fake-order-protector')), 409);
+        }
 
-        wp_send_json_success(array('message' => __('Lead marked as recovered!', 'advance-fake-order-protector')));
+        // The status guard keeps an order placed during this request as converted.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared operations on plugin-owned recovery/blocklist tables require current records and counts after admin or checkout writes.
+        $updated = $wpdb->query($wpdb->prepare(
+            "UPDATE %i SET status = %s, updated_at = %s WHERE id = %d AND status <> 'converted'", $table,
+            $status,
+            current_time('mysql'),
+            $id
+        ));
+        if ($updated === false) {
+            wp_send_json_error(array('message' => __('Could not save the status. Please try again.', 'advance-fake-order-protector')), 500);
+        }
+
+        wp_send_json_success(array(
+            /* translators: %s: new lead status */
+            'message' => sprintf(__('Status changed to %s.', 'advance-fake-order-protector'), $statuses[$status]),
+            'status'  => $status,
+            'counts'  => self::get_status_counts(),
+        ));
     }
 }

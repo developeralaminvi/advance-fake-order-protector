@@ -1,31 +1,19 @@
 <?php
-/** Privacy, consent and local data retention. GPLv2 or later. */
+/** Privacy and local data retention. GPLv2 or later. */
 if (!defined('ABSPATH')) { exit; }
 
 class AFOP_Privacy {
     public function __construct() {
         add_action('afop_daily_cleanup', array($this, 'cleanup'));
-        add_action('woocommerce_after_checkout_billing_form', array($this, 'consent_field'));
         add_action('admin_init', array($this, 'privacy_policy'));
         add_filter('wp_privacy_personal_data_exporters', array($this, 'exporters'));
         add_filter('wp_privacy_personal_data_erasers', array($this, 'erasers'));
     }
 
-    public function consent_field() {
-        if (get_option('afop_enable_incomplete_capture', 'no') !== 'yes') { return; }
-        echo '<p class="form-row form-row-wide"><label><input type="checkbox" id="afop-recovery-consent" name="afop_recovery_consent" value="yes"> ';
-        echo esc_html__('I agree that this store may save my contact details and cart before I place an order, to help me complete my purchase.', 'advance-fake-order-protector');
-        $url = get_privacy_policy_url();
-        if ($url) {
-            echo ' <a href="' . esc_url($url) . '">' . esc_html__('Privacy policy', 'advance-fake-order-protector') . '</a>';
-        }
-        echo '</label></p>';
-    }
-
     public function privacy_policy() {
         if (!function_exists('wp_add_privacy_policy_content')) { return; }
         wp_add_privacy_policy_content('Sarkar IT Fake Order Protector', wp_kses_post(
-            '<p>Suggested text: We check phone numbers and IP addresses against our local order protection lists. We keep a separate order protection history for up to two days. If you consent to checkout recovery, we save your contact details, address, IP address and cart before an order is placed. Checkout recovery records are removed after our configured retention period (default 30 days). We retain blocklist entries until manually removed for fraud prevention. If enabled by the store, administrators can send your phone number to configured courier services (BDCourier, Steadfast or Pathao) to retrieve delivery history. Courier responses are cached locally for the configured duration. Opening a courier report can query every configured provider; cached responses are reused until expired or explicitly refreshed. Local credential checks send no data. Providers receive the store server IP as part of the connection. Include the enabled providers and their policies in your privacy notice. WhatsApp links open an external service only when clicked. Adapt this text to the services you enable and include their terms and privacy policies.</p>'
+            '<p>Suggested text: We check phone numbers and IP addresses against our local order protection lists. We keep a separate order protection history for up to two days. If checkout recovery is enabled, we automatically save your name, phone number, email, address, IP address and cart as soon as a valid phone number is present in the checkout form, before an order is placed, so that we can contact you about completing your purchase. Checkout recovery records are removed after our configured retention period (default 30 days). We retain blocklist entries until manually removed for fraud prevention. If enabled by the store, administrators can send your phone number to configured courier services (BDCourier, Steadfast or Pathao) to retrieve delivery history. Courier responses are cached locally for the configured duration. Opening a courier report can query every configured provider; cached responses are reused until expired or explicitly refreshed. Local credential checks send no data. Providers receive the store server IP as part of the connection. Include the enabled providers and their policies in your privacy notice. WhatsApp links open an external service only when clicked. Adapt this text to the services you enable and include their terms and privacy policies.</p>'
         ));
     }
 
